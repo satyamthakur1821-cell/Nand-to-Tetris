@@ -1,114 +1,149 @@
-"""Hack assembler (two-pass).  K = 26 ->  extra feature: clear error
-messages with line numbers instead of crashing.
-Usage: python assembler.py Prog.asm   ->  writes Prog.hack
 """
-import re
+Hack Assembler  -  Capstone Project, Part B
+K = 42  ->  K mod 3 = 0  ->  Extra feature: save all labels and variables
+                              with their addresses in symbols.txt
+
+Usage:   python assembler.py Prog.asm
+Output:  Prog.hack  (and symbols.txt in the same folder)
+"""
+
 import sys
+import os
 
-SYMBOLS = {"SP": 0, "LCL": 1, "ARG": 2, "THIS": 3, "THAT": 4,
-           "SCREEN": 16384, "KBD": 24576}
-for i in range(16):
-    SYMBOLS[f"R{i}"] = i
+# ---------------------------------------------------------------
+# Lookup tables (from the Hack machine-language spec)
+# ---------------------------------------------------------------
 
+# comp part: a-bit + 6 c-bits  (7 bits total)
 COMP = {
-    "0": "0101010", "1": "0111111", "-1": "0111010",
-    "D": "0001100", "A": "0110000", "!D": "0001101", "!A": "0110001",
-    "-D": "0001111", "-A": "0110011", "D+1": "0011111", "A+1": "0110111",
-    "D-1": "0001110", "A-1": "0110010", "D+A": "0000010", "D-A": "0010011",
+    "0":   "0101010", "1":   "0111111", "-1":  "0111010",
+    "D":   "0001100", "A":   "0110000", "!D":  "0001101",
+    "!A":  "0110001", "-D":  "0001111", "-A":  "0110011",
+    "D+1": "0011111", "A+1": "0110111", "D-1": "0001110",
+    "A-1": "0110010", "D+A": "0000010", "D-A": "0010011",
     "A-D": "0000111", "D&A": "0000000", "D|A": "0010101",
+    # same as above but using M instead of A  (a-bit = 1)
+    "M":   "1110000", "!M":  "1110001", "-M":  "1110011",
+    "M+1": "1110111", "M-1": "1110010", "D+M": "1000010",
+    "D-M": "1010011", "M-D": "1000111", "D&M": "1000000",
+    "D|M": "1010101",
 }
-# same operations using M instead of A (a-bit = 1)
-for k, v in list(COMP.items()):
-    if "A" in k:
-        COMP[k.replace("A", "M")] = "1" + v[1:]
 
-DEST = {"": "000", "M": "001", "D": "010", "MD": "011",
-        "A": "100", "AM": "101", "AD": "110", "AMD": "111"}
-JUMP = {"": "000", "JGT": "001", "JEQ": "010", "JGE": "011",
-        "JLT": "100", "JNE": "101", "JLE": "110", "JMP": "111"}
+# jump part: 3 bits
+JUMP = {
+    "":    "000", "JGT": "001", "JEQ": "010", "JGE": "011",
+    "JLT": "100", "JNE": "101", "JLE": "110", "JMP": "111",
+}
 
-NAME = re.compile(r"^[A-Za-z_.$:][A-Za-z0-9_.$:]*$")
+# Predefined symbols
+PREDEFINED = {
+    "SP": 0, "LCL": 1, "ARG": 2, "THIS": 3, "THAT": 4,
+    "SCREEN": 16384, "KBD": 24576,
+}
+for i in range(16):
+    PREDEFINED["R" + str(i)] = i
 
 
-def assemble(lines):
-    errors = []          # list of (line_number, message)
-    symbols = dict(SYMBOLS)
-    code = []            # list of (line_number, text)
+# ---------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------
 
-    # ---------- First pass: remove comments/blanks, record labels ----------
-    for n, raw in enumerate(lines, 1):
-        text = raw.split("//")[0].replace(" ", "").replace("\t", "").strip()
-        if not text:
+def clean(line):
+    """Remove comment and all spaces from a line."""
+    if "//" in line:
+        line = line[:line.index("//")]
+    return line.replace(" ", "").replace("\t", "").strip()
+
+
+def dest_bits(dest):
+    """dest can be any mix of A, D, M (e.g. 'AM', 'MD').
+    Bits are in order  A D M."""
+    a = "1" if "A" in dest else "0"
+    d = "1" if "D" in dest else "0"
+    m = "1" if "M" in dest else "0"
+    return a + d + m
+
+
+def to_16_bits(number):
+    return format(number, "016b")
+
+
+# ---------------------------------------------------------------
+# Main assembler
+# ---------------------------------------------------------------
+
+def assemble(asm_path):
+    with open(asm_path, encoding="utf-8", errors="replace") as f:
+        raw_lines = f.readlines()
+
+    symbols = dict(PREDEFINED)
+    labels = {}        # only for symbols.txt
+    variables = {}     # only for symbols.txt
+
+    # ---------- First reading: clean lines, record labels ----------
+    instructions = []          # only real instructions (no labels)
+    for line in raw_lines:
+        line = clean(line)
+        if line == "":
             continue
-        if text.startswith("("):
-            if not text.endswith(")") or not NAME.match(text[1:-1]):
-                errors.append((n, f"invalid label '{text}'"))
-            else:
-                symbols[text[1:-1]] = len(code)   # address of next instruction
+        if line.startswith("(") and line.endswith(")"):
+            name = line[1:-1]
+            # label = address of the NEXT instruction
+            symbols[name] = len(instructions)
+            labels[name] = len(instructions)
         else:
-            code.append((n, text))
+            instructions.append(line)
 
-    # ---------- Second pass: translate to 16-bit binary ----------
-    out = []
-    next_var = 16
-    for n, text in code:
-        if text.startswith("@"):
-            val = text[1:]
-            if val.isdigit():
-                num = int(val)
-                if num > 32767:
-                    errors.append((n, f"number too large '{text}' (max 32767)"))
-                    continue
-            elif NAME.match(val):
-                if val not in symbols:
-                    symbols[val] = next_var
-                    next_var += 1
-                num = symbols[val]
+    # ---------- Second reading: translate to 16 bits ----------
+    next_variable = 16
+    output = []
+    for line in instructions:
+        if line.startswith("@"):
+            # ---- A-instruction ----
+            value = line[1:]
+            if value.isdigit():
+                number = int(value)
             else:
-                errors.append((n, f"invalid A-instruction '{text}'"))
-                continue
-            out.append(format(num, "016b"))
+                if value not in symbols:
+                    # new variable -> next free RAM address
+                    symbols[value] = next_variable
+                    variables[value] = next_variable
+                    next_variable += 1
+                number = symbols[value]
+            output.append(to_16_bits(number))
         else:
-            dest, jump, comp = "", "", text
+            # ---- C-instruction:  dest=comp;jump ----
+            dest, jump = "", ""
+            comp = line
             if "=" in comp:
                 dest, comp = comp.split("=", 1)
             if ";" in comp:
                 comp, jump = comp.split(";", 1)
-            if dest not in DEST:
-                errors.append((n, f"invalid destination '{dest}'"))
-            elif comp not in COMP:
-                errors.append((n, f"invalid instruction '{text}' (bad computation '{comp}')"))
-            elif jump not in JUMP:
-                errors.append((n, f"invalid jump '{jump}'"))
-            else:
-                out.append("111" + COMP[comp] + DEST[dest] + JUMP[jump])
-    return out, errors
+            output.append("111" + COMP[comp] + dest_bits(dest) + JUMP[jump])
 
+    # ---------- Write .hack file ----------
+    hack_path = os.path.splitext(asm_path)[0] + ".hack"
+    with open(hack_path, "w") as f:
+        f.write("\n".join(output) + "\n")
 
-def main():
-    if len(sys.argv) != 2 or not sys.argv[1].endswith(".asm"):
-        print("Usage: python assembler.py Prog.asm")
-        sys.exit(1)
-    path = sys.argv[1]
-    try:
-        with open(path) as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        print(f"Error: file '{path}' not found")
-        sys.exit(1)
+    # ---------- Extra feature (K mod 3 = 0): symbols.txt ----------
+    sym_path = os.path.join(os.path.dirname(os.path.abspath(asm_path)),
+                            "symbols.txt")
+    with open(sym_path, "w") as f:
+        f.write("Symbol table for " + os.path.basename(asm_path) + "\n\n")
+        f.write("LABELS (ROM address)\n")
+        for name, addr in labels.items():
+            f.write(f"{name:<30} {addr}\n")
+        f.write("\nVARIABLES (RAM address)\n")
+        for name, addr in variables.items():
+            f.write(f"{name:<30} {addr}\n")
 
-    out, errors = assemble(lines)
-    if errors:
-        for n, msg in errors:
-            print(f"Line {n}: {msg}")
-        print(f"Assembly failed with {len(errors)} error(s). No .hack file written.")
-        sys.exit(1)
-
-    hack = path[:-4] + ".hack"
-    with open(hack, "w") as f:
-        f.write("\n".join(out) + "\n")
-    print(f"OK: wrote {hack} ({len(out)} instructions)")
+    print(f"Done: {hack_path}  ({len(output)} instructions)")
+    print(f"Symbols saved in: {sym_path}")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        print("Usage: python assembler.py Prog.asm")
+        sys.exit(1)
+    assemble(sys.argv[1])

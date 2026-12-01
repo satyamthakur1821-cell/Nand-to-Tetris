@@ -1,10 +1,14 @@
-// Computer.hdl  -  ROM32K + CPU + Memory
+// Computer.hdl  -  Capstone Project, Part A
+// ROM32K holds the program, CPU runs it, Memory holds data + screen + keyboard.
+
 CHIP Computer {
     IN reset;
 
     PARTS:
     ROM32K(address=pc, out=instruction);
+
     CPU(inM=memOut, instruction=instruction, reset=reset,
         outM=outM, writeM=writeM, addressM=addressM, pc=pc);
+
     Memory(in=outM, load=writeM, address=addressM, out=memOut);
 }

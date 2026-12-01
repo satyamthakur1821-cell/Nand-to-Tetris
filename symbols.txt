@@ -1,0 +1,19 @@
+Symbol table for Box.asm
+
+LABELS (ROM address)
+MAIN                           0
+BLACK                          8
+START                          10
+ROWSKIP                        18
+DRAWROWS                       30
+ROWLOOP                        34
+WORDLOOP                       46
+NEXTROW                        61
+
+VARIABLES (RAM address)
+color                          16
+addr                           17
+r                              18
+h                              19
+w                              20
+p                              21

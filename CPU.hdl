@@ -1,42 +1,62 @@
-// CPU.hdl  -  Hack CPU (built with built-in ALU, ARegister, DRegister, PC)
+// CPU.hdl  -  Capstone Project, Part A
+// Instruction format:
+//   A-instruction: 0vvvvvvvvvvvvvvv
+//   C-instruction: 111a cccc ccdd djjj
+//     instruction[15]     = 1 for C-instruction
+//     instruction[12]     = a  (0: use A, 1: use M)
+//     instruction[6..11]  = c1..c6 (ALU control: zx nx zy ny f no)
+//     instruction[5]      = d1 -> store in A
+//     instruction[4]      = d2 -> store in D
+//     instruction[3]      = d3 -> store in M
+//     instruction[0..2]   = jump bits (j3 = >0, j2 = =0, j1 = <0)
+
 CHIP CPU {
     IN  inM[16], instruction[16], reset;
     OUT outM[16], writeM, addressM[15], pc[15];
 
     PARTS:
-    // instruction[15] = 0 -> A-instruction, 1 -> C-instruction
-    Not(in=instruction[15], out=isA);
+    // ---------- Decode instruction type ----------
+    Not(in=instruction[15], out=isA);       // A-instruction
+    And(a=instruction[15], b=true, out=isC); // C-instruction
 
-    // A register: load on A-instruction, or on C-instruction with dest bit d1 (bit 5)
-    And(a=instruction[15], b=instruction[5], out=cToA);
-    Or(a=isA, b=cToA, out=loadA);
+    // ---------- A register ----------
+    // Input: the instruction itself (A-instr) or the ALU output (C-instr)
     Mux16(a=aluOut, b=instruction, sel=isA, out=aIn);
+    // Load A if A-instruction, or C-instruction with d1 = 1
+    And(a=isC, b=instruction[5], out=cLoadA);
+    Or(a=isA, b=cLoadA, out=loadA);
     ARegister(in=aIn, load=loadA, out=aOut, out[0..14]=addressM);
 
-    // D register: C-instruction with dest bit d2 (bit 4)
-    And(a=instruction[15], b=instruction[4], out=loadD);
+    // ---------- D register ----------
+    And(a=isC, b=instruction[4], out=loadD);
     DRegister(in=aluOut, load=loadD, out=dOut);
 
-    // ALU second input: A or M, chosen by the a-bit (bit 12)
-    Mux16(a=aOut, b=inM, sel=instruction[12], out=aluY);
-    ALU(x=dOut, y=aluY,
+    // ---------- ALU ----------
+    // Second input: A or M, chosen by the a-bit
+    And(a=isC, b=instruction[12], out=useM);
+    Mux16(a=aOut, b=inM, sel=useM, out=aOrM);
+    ALU(x=dOut, y=aOrM,
         zx=instruction[11], nx=instruction[10],
         zy=instruction[9],  ny=instruction[8],
         f=instruction[7],   no=instruction[6],
         out=aluOut, out=outM, zr=zr, ng=ng);
 
-    // write to memory: C-instruction with dest bit d3 (bit 3)
-    And(a=instruction[15], b=instruction[3], out=writeM);
+    // ---------- writeM ----------
+    And(a=isC, b=instruction[3], out=writeM);
 
-    // jump logic: j1 (bit 2) = out<0, j2 (bit 1) = out=0, j3 (bit 0) = out>0
-    Or(a=zr, b=ng, out=zrOrNg);
-    Not(in=zrOrNg, out=pos);
-    And(a=instruction[2], b=ng,  out=jLT);
-    And(a=instruction[1], b=zr,  out=jEQ);
-    And(a=instruction[0], b=pos, out=jGT);
-    Or(a=jLT, b=jEQ, out=jLE);
-    Or(a=jLE, b=jGT, out=jumpCond);
-    And(a=instruction[15], b=jumpCond, out=jump);
+    // ---------- Jump logic ----------
+    Not(in=zr, out=notZr);
+    Not(in=ng, out=notNg);
+    And(a=notZr, b=notNg, out=pos);            // out > 0
 
-    PC(in=aOut, load=jump, inc=true, reset=reset, out[0..14]=pc);
+    And(a=instruction[2], b=ng,  out=jlt);     // jump if < 0
+    And(a=instruction[1], b=zr,  out=jeq);     // jump if = 0
+    And(a=instruction[0], b=pos, out=jgt);     // jump if > 0
+    Or(a=jlt, b=jeq, out=jle);
+    Or(a=jle, b=jgt, out=jumpCond);
+    And(a=isC, b=jumpCond, out=doJump);
+
+    // ---------- Program counter ----------
+    // reset has top priority, then load (jump), else inc
+    PC(in=aOut, load=doJump, inc=true, reset=reset, out[0..14]=pc);
 }
